@@ -16,7 +16,7 @@ From the repo directory, in an interactive terminal:
 sudo python3 dors_pas.py
 ```
 
-You’ll need Python 3.9 or later. The script uses only the standard library. It needs `sudo` to change sleep and charging settings. I tested it on an **M5 MacBook Air running macOS 26.5.2**, firmware `18000.121.3`. Charging control is firmware-dependent.
+You’ll need Python 3.9 or later. The script uses only the standard library. It needs `sudo` to change sleep and charging settings. I tested it on an **M5 MacBook Air**. Charging control is firmware-dependent.
 
 | Key | Action |
 | --- | --- |
@@ -27,6 +27,8 @@ You’ll need Python 3.9 or later. The script uses only the standard library. It
 | **Ctrl-C** | Quit and release both modes |
 
 The charging pause requires external power and at least 10% battery. Unplugging or dropping below 10% releases it. Plugging back in leaves it off. In iTerm2, `WAKE` and `HOLD` turn red when their respective modes are on.
+
+When the direct SMC control is unavailable, HOLD uses the macOS charge limit. It requires a limit already enabled in Battery settings. The temporary limit is the current battery level clamped between 11% and your usual limit. macOS can take a couple of minutes to apply it and may bring the battery back down to the target if it is already above it. Releasing HOLD restores your usual limit.
 
 ## Reading the output
 

@@ -360,6 +360,10 @@ class SMCMessage(ctypes.Structure):
     ]
 
 
+class ChargeControlUnavailable(RuntimeError):
+    """A charging control is unavailable before any setting was changed."""
+
+
 class ChargeControl:
     """The AppleSMCKeysEndpoint CHTE control verified on this M5."""
 
@@ -415,10 +419,14 @@ class ChargeControl:
             self.connection, 2, ctypes.byref(request), ctypes.sizeof(request),
             ctypes.byref(result), ctypes.byref(result_size),
         )
+        if operation == 9 and error == 0xe00002c1:
+            raise ChargeControlUnavailable("this firmware restricts access to the CHTE charge-inhibit key")
         if error:
             raise RuntimeError(f"CHTE operation {operation} failed: IOKit error 0x{error:08x}")
         if result_size.value != ctypes.sizeof(result):
             raise RuntimeError(f"CHTE operation {operation} returned {result_size.value} bytes, expected 80")
+        if operation == 9 and result.result == 0x84:
+            raise ChargeControlUnavailable("this firmware does not expose the CHTE charge-inhibit key")
         if result.result:
             raise RuntimeError(
                 f"CHTE operation {operation} failed: SMC result 0x{result.result:02x}, status 0x{result.status:02x}"
@@ -427,6 +435,8 @@ class ChargeControl:
 
     def check_key(self) -> None:
         info = self._request(9).info
+        if info.size == 0:
+            raise ChargeControlUnavailable("this firmware exposes no writable CHTE charge-inhibit value")
         kind = info.kind.to_bytes(4, "big")
         if info.size != 4 or kind != b"ui32":
             raise RuntimeError(f"CHTE must be a four-byte ui32, got size={info.size}, type={kind!r}")
@@ -441,27 +451,106 @@ class ChargeControl:
             raise RuntimeError(f"CHTE write verification failed: expected 0x{value.hex()}, got 0x{actual.hex()}")
 
 
+class NativeChargeHold:
+    """Temporarily lower an already-enabled macOS charge limit."""
+
+    DOMAIN = "/var/root/Library/Preferences/com.apple.smartcharging.topoffprotection"
+    LIMIT = "mclLimitValue"
+    FEATURE = "MCLFeatureState"
+    NOTIFICATION = "com.apple.smartcharging.defaultschanged"
+    MIN_TARGET = 11
+
+    def __init__(self, level: int) -> None:
+        try:
+            enabled = self.feature_enabled()
+            self.original = self.read_limit()
+        except RuntimeError as exc:
+            raise ChargeControlUnavailable(f"could not read the macOS charge limit: {exc}") from exc
+        if not enabled or not 80 <= self.original <= 100:
+            raise ChargeControlUnavailable("enable a native charge limit of 80–100% in Battery settings first")
+        self.target = min(self.original, max(level, self.MIN_TARGET))
+
+    @classmethod
+    def feature_enabled(cls) -> bool:
+        value = run("/usr/bin/defaults", "read", cls.DOMAIN, cls.FEATURE).strip().lower()
+        if value in (b"1", b"true", b"yes"):
+            return True
+        if value in (b"0", b"false", b"no"):
+            return False
+        raise RuntimeError(f"Unexpected macOS charge limit switch: {value!r}")
+
+    @classmethod
+    def read_limit(cls) -> int:
+        value = run("/usr/bin/defaults", "read", cls.DOMAIN, cls.LIMIT).strip()
+        if not re.fullmatch(rb"100|[1-9][0-9]?", value):
+            raise RuntimeError(f"Unexpected macOS charge limit: {value!r}")
+        return int(value)
+
+    @classmethod
+    def write_limit(cls, limit: int) -> None:
+        run("/usr/bin/defaults", "write", cls.DOMAIN, cls.LIMIT, "-int", str(limit))
+        run("/usr/bin/notifyutil", "-p", cls.NOTIFICATION)
+        actual = cls.read_limit()
+        if actual != limit:
+            raise RuntimeError(f"macOS charge limit readback was {actual}%, expected {limit}%")
+
+    def enable(self) -> None:
+        if self.target != self.original:
+            self.write_limit(self.target)
+
+    def verify(self) -> None:
+        if not self.feature_enabled():
+            raise RuntimeError("The macOS charge limit was turned off during HOLD")
+        actual = self.read_limit()
+        if actual != self.target:
+            raise RuntimeError(f"macOS charge limit changed during HOLD: expected {self.target}%, got {actual}%")
+
+    def restore(self) -> None:
+        if self.target == self.original:
+            return
+        actual = self.read_limit()
+        if actual == self.original:
+            return
+        if actual != self.target:
+            raise RuntimeError(f"macOS charge limit changed to {actual}% outside dors-pas")
+        self.write_limit(self.original)
+
+
 class ChargeInhibition:
-    """Own only the inhibit value set by this invocation."""
+    """Restore any charging setting changed by this invocation."""
 
     def __init__(self) -> None:
         self.control: Optional[ChargeControl] = None
+        self.native: Optional[NativeChargeHold] = None
 
     @property
     def enabled(self) -> bool:
-        return self.control is not None
+        return self.control is not None or self.native is not None
 
     def sync(self, power: PowerStatus, arrow: Optional[Arrow]) -> None:
         if not power.can_inhibit or arrow is Arrow.DOWN:
             self.disable()
+        elif self.native is not None:
+            self.native.verify()
         elif self.control is not None:
             actual = self.control.read()
             if actual != ChargeControl.INHIBITED:
                 raise RuntimeError(f"CHTE changed while charge inhibition was active: 0x{actual.hex()}")
         elif arrow is Arrow.UP:
-            self.enable()
+            try:
+                self.enable(power.battery_level)
+            except ChargeControlUnavailable as exc:
+                print(f"dors-pas: charge inhibition unavailable: {exc}", file=sys.stderr, flush=True)
 
-    def enable(self) -> None:
+    def enable(self, level: int) -> None:
+        try:
+            self.enable_smc()
+        except ChargeControlUnavailable:
+            # Register cleanup before the native preference can be changed.
+            self.native = NativeChargeHold(level)
+            self.native.enable()
+
+    def enable_smc(self) -> None:
         control = ChargeControl()
         try:
             control.check_key()
@@ -476,6 +565,10 @@ class ChargeInhibition:
         control.write(ChargeControl.INHIBITED)
 
     def disable(self) -> None:
+        if self.native is not None:
+            self.native.restore()
+            self.native = None
+            return
         control = self.control
         if control is None:
             return
