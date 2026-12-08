@@ -51,8 +51,24 @@ The native diagnostic and the first live run used a target two percentage points
 
 Simulated tests covered the current bounds, restoration on Down, unplug, low battery and exit, and restoration after a notification failure. The 76% run exercised the current rule in the middle of its range. A live check at the 11% floor and a logged charging restart after releasing native HOLD remain to be recorded.
 
+## 2026-12-08 · macOS calibration overrides native HOLD
+
+On the M5 MacBook Air running macOS 26.7.3 (25G342), the battery charged from 50% to 89% while `charging-inhibition` displayed `TRUE`. After HOLD was released, charging continued to 99%. The owner had previously seen macOS charge past the usual 80% limit without dors-pas. This was the first observed occurrence with HOLD active.
+
+| Local time (UTC+07) | Evidence |
+| --- | --- |
+| 12:38:04 | `powerd` recorded that the last full charge was 21.0 days ago, requested a full charge, and posted `com.apple.system.powersources.chargingtofulloverride`. `PowerUIAgent` logged `Battery mitigations are in place, MCL will be ignored`. |
+| 12:38:17–12:38:19 | The script started at 50%, and Up turned HOLD on. `PowerUIAgent` logged again at 12:38:19 that it was ignoring the limit. With the usual 80% ceiling, the script's target rule gives a temporary target of 50%. |
+| 12:39:05–13:17:59 | The table showed `FROM_PLUG` and `CHARGING` at 50%, then showed charging past 80% at 13:06:55 and up to 89% at 13:17:59 with HOLD still on. |
+| 13:18:35–13:38:32 | HOLD was released at 89%. The battery reached 99% before unplugging. At unplug, `powerd` still reported `Charge To Full Request:1`. |
+| 13:40:15–14:00:21 | After reconnecting, HOLD was enabled again at 99%, and the table again showed `FROM_PLUG` and `CHARGING` before unplugging cleared HOLD. `PowerUIAgent` continued to log that the limit was ignored. |
+
+Apple documents occasional full charges to keep the battery gauge accurate even with Charge Limit enabled. The system journal confirms that this happened here. A later read-only `notifyutil -g com.apple.system.powersources.chargingtofulloverride` returned state `1`. The old native HOLD check read back the preference, which could still contain the requested target while macOS ignored it. [Apple Charge Limit documentation](https://support.apple.com/en-us/102338#charge-limit) · [Ampere's technical notes on the native override](https://amperebattery.app/tech.html#firmware-without-chte-macos-27)
+
+dors-pas now reads the override before requesting a native HOLD and checks it during the hold. If macOS reports an override or the state cannot be verified, the script prints the reason and refuses the request or releases the active hold and restores the previous limit. Awake mode continues independently. Press Up again after macOS clears the override to request another hold. macOS controls when its calibration charge ends.
+
 ## Reading the power state
 
-The table reports the inhibit setting separately from the measured power flow. It uses external input power and signed battery current to show what the bank and internal battery are doing. HOLD can be active while macOS is still reporting charging.
+The table reports the inhibit setting separately from the measured power flow. It uses external input power and signed battery current to show what the bank and internal battery are doing. HOLD can be active while macOS is still applying the limit and reporting charging.
 
 The live timings describe when the table first reported each change. The hardware may have reacted before macOS published the new reading.

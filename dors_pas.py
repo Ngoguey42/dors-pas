@@ -3,10 +3,10 @@ r"""Right/Left control awake mode. Up/Down control charge inhibition. Ctrl-C qui
 
 Run with sudo: sudo python3 dors_pas.py
 
-From a checkout of the notes branch, view the spec with:
-git --no-pager show HEAD:specs/dors-pas.md
+From the project directory, view the specification lens with:
+cat specs.intent.lens.md
 
-Spec commit: eafa9f083fde6909fc6ef17f46fa79ee7ab2121b
+Spec commit: a4e1fecb6e9978fa99a1207ea919169ea618370b
 """
 
 import argparse
@@ -458,6 +458,7 @@ class NativeChargeHold:
     LIMIT = "mclLimitValue"
     FEATURE = "MCLFeatureState"
     NOTIFICATION = "com.apple.smartcharging.defaultschanged"
+    FULL_CHARGE_OVERRIDE = "com.apple.system.powersources.chargingtofulloverride"
     MIN_TARGET = 11
 
     def __init__(self, level: int) -> None:
@@ -469,6 +470,18 @@ class NativeChargeHold:
         if not enabled or not 80 <= self.original <= 100:
             raise ChargeControlUnavailable("enable a native charge limit of 80–100% in Battery settings first")
         self.target = min(self.original, max(level, self.MIN_TARGET))
+
+    @classmethod
+    def require_no_full_charge_override(cls) -> None:
+        try:
+            value = run("/usr/bin/notifyutil", "-g", cls.FULL_CHARGE_OVERRIDE).strip()
+        except RuntimeError as exc:
+            raise ChargeControlUnavailable(f"could not read the macOS full-charge override: {exc}") from exc
+        name = cls.FULL_CHARGE_OVERRIDE.encode()
+        if value == name + b" 1":
+            raise ChargeControlUnavailable("macOS is overriding the native charge limit to charge to 100%")
+        if value != name + b" 0":
+            raise ChargeControlUnavailable(f"unexpected macOS full-charge override response: {value!r}")
 
     @classmethod
     def feature_enabled(cls) -> bool:
@@ -531,7 +544,13 @@ class ChargeInhibition:
         if not power.can_inhibit or arrow is Arrow.DOWN:
             self.disable()
         elif self.native is not None:
-            self.native.verify()
+            try:
+                self.native.require_no_full_charge_override()
+            except ChargeControlUnavailable as exc:
+                print(f"dors-pas: releasing native charge inhibition: {exc}", file=sys.stderr, flush=True)
+                self.disable()
+            else:
+                self.native.verify()
         elif self.control is not None:
             actual = self.control.read()
             if actual != ChargeControl.INHIBITED:
@@ -546,6 +565,7 @@ class ChargeInhibition:
         try:
             self.enable_smc()
         except ChargeControlUnavailable:
+            NativeChargeHold.require_no_full_charge_override()
             # Register cleanup before the native preference can be changed.
             self.native = NativeChargeHold(level)
             self.native.enable()
